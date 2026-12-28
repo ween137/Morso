@@ -1,17 +1,78 @@
 name: build-apk
-on: [push, workflow_dispatch]
+on:
+  push:
+  workflow_dispatch:
+    inputs:
+      play:
+        description: "Also build the Google Play bundle (AAB)"
+        type: boolean
+        default: false
+# a new upload cancels a build that is still running
+concurrency:
+  group: marsa-release
+  cancel-in-progress: true
 jobs:
   apk:
     runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      SUPABASE_URL: https://nnwirqxapbrrdkmzywav.supabase.co
+      SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+      KEYSTORE: ${{ secrets.MARSA_KEYSTORE_B64 }}
     steps:
       - uses: actions/checkout@v4
-      - run: unzip -o marsa.zip && cp -r marsa/. . && rm -rf marsa
+      - run: unzip -o "$(ls *.zip | head -1)" && cp -r marsa/. . && rm -rf marsa
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: "17" }
       - uses: subosito/flutter-action@v2
         with: { channel: stable, flutter-version: "3.35.x" }
+      - name: Permanent signing key
+        run: |
+          echo "BUILD=$((GITHUB_RUN_NUMBER + 100))" >> "$GITHUB_ENV"
+          if [ -n "$KEYSTORE" ]; then
+            mkdir -p "$HOME/.android"
+            echo "$KEYSTORE" | base64 -d > "$HOME/.android/debug.keystore"
+            echo "ANDROID_USER_HOME=$HOME/.android" >> "$GITHUB_ENV"
+          else
+            echo "::warning::MARSA_KEYSTORE_B64 is missing, this build will not be published as an update"
+          fi
       - run: bash tool/prepare_android.sh
+      - name: Keep Gradle within the runner's memory
+        run: |
+          mkdir -p "$HOME/.gradle"
+          printf '%s\n' \
+            'org.gradle.jvmargs=-Xmx3g -XX:MaxMetaspaceSize=1g -XX:ReservedCodeCacheSize=256m' \
+            'org.gradle.daemon=false' \
+            'org.gradle.workers.max=2' \
+            'kotlin.compiler.execution.strategy=in-process' \
+            > "$HOME/.gradle/gradle.properties"
       - run: flutter pub get
-      - run: flutter build apk --release
+        timeout-minutes: 8
+      - run: flutter build apk --release --target-platform android-arm,android-arm64 --build-number="$BUILD" --dart-define=BUILD="$BUILD"
+        timeout-minutes: 30
       - uses: actions/upload-artifact@v4
         with: { name: marsa-apk, path: build/app/outputs/flutter-apk/app-release.apk }
+      - name: Send the update to all phones
+        if: env.KEYSTORE != '' && env.SERVICE_KEY != ''
+        run: |
+          set -euo pipefail
+          APK=build/app/outputs/flutter-apk/app-release.apk
+          SIGNER="$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)"
+          "$SIGNER" verify --print-certs "$APK" | grep -q "CN=MARSA" || { echo "::error::APK is not signed with the MARSA key"; exit 1; }
+          auth=(-H "apikey: $SERVICE_KEY" -H "Authorization: Bearer $SERVICE_KEY")
+          FILE="marsa-$BUILD.apk"
+          curl -fsS "${auth[@]}" -H "Content-Type: application/vnd.android.package-archive" -H "x-upsert: true" \
+            --data-binary @"$APK" "$SUPABASE_URL/storage/v1/object/releases/$FILE"
+          NOTES="$(cat release_notes.txt 2>/dev/null || echo 'تحسينات جديدة')"
+          jq -n --argjson build "$BUILD" --arg url "$SUPABASE_URL/storage/v1/object/public/releases/$FILE" --arg notes "$NOTES" \
+            '{id: 1, build: $build, apk_url: $url, notes: $notes, updated_at: (now | todate)}' |
+          curl -fsS "${auth[@]}" -H "Content-Type: application/json" -H "Prefer: resolution=merge-duplicates" \
+            --data-binary @- "$SUPABASE_URL/rest/v1/app_release?on_conflict=id"
+          # keep storage small: drop the release from three builds ago
+          curl -sS -X DELETE "${auth[@]}" "$SUPABASE_URL/storage/v1/object/releases/marsa-$((BUILD - 3)).apk" || true
+      - name: Google Play bundle
+        if: inputs.play && env.KEYSTORE != ''
+        run: flutter build appbundle --release --build-number="$BUILD" --dart-define=BUILD="$BUILD" --dart-define=DIST=play
+      - uses: actions/upload-artifact@v4
+        if: inputs.play && env.KEYSTORE != ''
+        with: { name: marsa-aab, path: build/app/outputs/bundle/release/app-release.aab }
